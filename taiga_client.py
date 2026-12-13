@@ -2,14 +2,35 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
+from contextvars import ContextVar
+from mimetypes import guess_type
 from typing import Any, AsyncIterator, Mapping, Sequence
 
 import httpx
 from httpx import Response
 from httpx._types import QueryParamTypes
+
+
+ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024
+STORY_ATTACHMENTS_PATH = "/userstories/attachments"
+_downloading_attachment: ContextVar[bool] = ContextVar("downloading_attachment", default=False)
+# Signed media URLs contain access tokens. Suppress HTTPX request logs only
+# while downloading one, including when several tools are running concurrently.
+logging.getLogger("httpx").addFilter(lambda record: not _downloading_attachment.get())
+
+
+def _attachment_metadata(attachment: Mapping[str, Any]) -> dict[str, Any]:
+    name = attachment.get("name") or f"attachment-{attachment['id']}"
+    return {
+        "id": attachment["id"],
+        "name": name,
+        "size": attachment.get("size"),
+        "mime_type": guess_type(name)[0],
+    }
 
 
 def _safe_json(response: Response) -> Any | None:
@@ -306,6 +327,74 @@ class TaigaClient:
     async def get_user_story(self, story_id: int) -> dict[str, Any]:
         data = await self._request("GET", f"/userstories/{story_id}")
         return dict(data)
+
+    async def list_story_attachments(self, story_id: int) -> list[dict[str, Any]]:
+        story = await self.get_user_story(story_id)
+        project_id = story["project"]
+        attachments = await self._get_all_pages(
+            STORY_ATTACHMENTS_PATH, params={"object_id": story_id, "project": project_id}
+        )
+        return [
+            _attachment_metadata(item)
+            for item in attachments
+            if item.get("object_id") == story_id and item.get("project") == project_id
+        ]
+
+    async def download_story_attachment(
+        self, story_id: int, attachment_id: int
+    ) -> tuple[dict[str, Any], bytes]:
+        story = await self.get_user_story(story_id)
+        attachment = await self._request("GET", f"{STORY_ATTACHMENTS_PATH}/{attachment_id}")
+        if attachment.get("object_id") != story_id or attachment.get("project") != story["project"]:
+            raise TaigaAPIError("Attachment does not belong to this user story", status_code=404)
+        metadata = _attachment_metadata(attachment)
+        size = metadata["size"]
+        limit_message = f"Attachment exceeds the {ATTACHMENT_MAX_BYTES}-byte limit"
+        if isinstance(size, int) and size > ATTACHMENT_MAX_BYTES:
+            raise TaigaAPIError(limit_message, status_code=413)
+
+        base = self._client.base_url
+        link = attachment.get("url")
+        if not isinstance(link, str) or not link:
+            raise TaigaAPIError("Taiga did not provide an attachment download link")
+        try:
+            url = base.join(link).copy_with(fragment=None)
+        except httpx.InvalidURL:
+            raise TaigaAPIError("Taiga returned an invalid attachment download link") from None
+        same_origin = (url.scheme, url.host, url.port) == (base.scheme, base.host, base.port)
+        # Taiga Cloud serves signed attachments on a separate first-party origin.
+        cloud_media = (
+            (base.scheme, base.host, base.port) == ("https", "api.taiga.io", None)
+            and (url.scheme, url.host, url.port) == ("https", "media-protected.taiga.io", None)
+        )
+        if url.userinfo or not (same_origin or cloud_media):
+            raise TaigaAPIError("Attachment download link is outside the configured Taiga origin")
+
+        request = self._client.build_request("GET", url, headers={"Accept-Encoding": "identity"})
+        if not same_origin:
+            request.headers.pop("Authorization", None)
+            request.headers.pop("Cookie", None)
+        log_scope = _downloading_attachment.set(True)
+        try:
+            response = await self._client.send(request, auth=None, stream=True, follow_redirects=False)
+            async with aclosing(response):
+                if response.status_code != 200:
+                    raise TaigaAPIError(
+                        f"Taiga attachment download returned HTTP {response.status_code}",
+                        status_code=response.status_code,
+                    )
+                data = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                    if len(data) + len(chunk) > ATTACHMENT_MAX_BYTES:
+                        raise TaigaAPIError(limit_message, status_code=413)
+                    data.extend(chunk)
+        except httpx.RequestError:
+            raise TaigaAPIError("Network error while downloading attachment") from None
+        finally:
+            _downloading_attachment.reset(log_scope)
+        if isinstance(size, int) and len(data) != size:
+            raise TaigaAPIError("Downloaded attachment size differs from Taiga metadata")
+        return metadata, bytes(data)
 
     async def update_user_story(self, story_id: int, payload: Mapping[str, Any]) -> dict[str, Any]:
         data = await self._request("PATCH", f"/userstories/{story_id}", json=payload)

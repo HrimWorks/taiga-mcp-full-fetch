@@ -47,6 +47,29 @@ stories = json.loads(taiga_stories_list(project_id=123))
 in_progress = [s for s in stories if s.get("status_extra_info", {}).get("name") == "In progress"]
 ```
 
+#### `taiga_story_attachments_list(user_story_id)`
+
+List all attachments for a story using its internal numeric ID. Returns an
+`attachments` array with each attachment's `id`, `name`, `size` in bytes
+and inferred `mime_type`. Unknown size or type is null. An empty array means
+the story has no attachments.
+
+#### `taiga_story_attachment_get(user_story_id, attachment_id, as_file=False)`
+
+Use an attachment ID from the list to retrieve up to 5 MiB. UTF-8 text files
+(including Markdown, JSON, XML and YAML) return text. PNG, JPEG, GIF and WebP
+return MCP image content with the type detected from the downloaded bytes.
+Other formats, other encodings, and requests with
+`as_file=True` return original bytes as a base64 MCP embedded resource.
+Its URI identifies the returned item. The bytes are in the result itself.
+
+The server checks access to the story and that the attachment belongs to it.
+Downloads use the fresh URL returned by Taiga. The configured Taiga origin
+is allowed, along with Taiga Cloud's protected media origin when using
+`https://api.taiga.io`. The latter receives only the signed URL, with no API
+authorization header or cookies. Redirects fail explicitly. Missing files, access
+failures, size violations, and network failures return tool errors.
+
 #### `taiga_stories_get(user_story_id)`
 
 Получение story по ID.

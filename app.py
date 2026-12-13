@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import datetime
 import hashlib
 import logging
@@ -20,7 +21,8 @@ from starlette.routing import Mount, Route
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+import httpx
+from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent, ToolAnnotations
 
 from taiga_client import TaigaAPIError, get_taiga_client
 from pydantic import BaseModel, ConfigDict
@@ -2229,6 +2231,77 @@ async def taiga_stories_get(user_story_id: int) -> dict[str, Any]:
     async with get_taiga_client() as client:
         story = await client.get_user_story(user_story_id)
     return dict(story)
+
+
+@asynccontextmanager
+async def _attachment_client():
+    try:
+        async with get_taiga_client() as client:
+            yield client
+    except TaigaAPIError as exc:
+        if exc.status_code in {401, 403}:
+            message = "Access denied by Taiga"
+        elif exc.status_code in {404, 410}:
+            message = "User story or attachment not found or inaccessible"
+        elif exc.payload is not None or exc.__cause__ is not None:
+            message = "Taiga API request failed"
+            if exc.status_code is not None:
+                message += f" (HTTP {exc.status_code})"
+        else:
+            message = str(exc)
+        raise TaigaAPIError(message, status_code=exc.status_code) from None
+    except httpx.RequestError:
+        raise TaigaAPIError("Network error while contacting Taiga") from None
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=True))
+async def taiga_story_attachments_list(user_story_id: int) -> dict[str, Any]:
+    """List all attachments of a user story by its internal ID, including their IDs and names."""
+    async with _attachment_client() as client:
+        return {"attachments": await client.list_story_attachments(user_story_id)}
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=True),
+    structured_output=False,
+)
+async def taiga_story_attachment_get(
+    user_story_id: int, attachment_id: int, as_file: bool = False
+) -> list[TextContent | ImageContent | EmbeddedResource]:
+    """Read an attachment up to 5 MiB. Use as_file to get the original bytes instead of a preview."""
+    async with _attachment_client() as client:
+        metadata, data = await client.download_story_attachment(user_story_id, attachment_id)
+    mime_type = metadata["mime_type"] or "application/octet-stream"
+    image_type = _attachment_image_type(data)
+    if image_type:
+        mime_type = metadata["mime_type"] = image_type
+    info = TextContent(type="text", text=json.dumps(metadata, ensure_ascii=False))
+    if not as_file:
+        if image_type:
+            return [info, ImageContent(type="image", mimeType=image_type, data=base64.b64encode(data).decode("ascii"))]
+        if mime_type.startswith("text/") or mime_type in {"application/json", "application/xml", "application/yaml"}:
+            try:
+                return [info, TextContent(type="text", text=data.decode("utf-8-sig"))]
+            except UnicodeDecodeError:
+                pass  # Preserve files in other encodings as original bytes.
+    resource = BlobResourceContents(
+        uri=f"taiga://userstories/{user_story_id}/attachments/{attachment_id}",
+        mimeType=mime_type,
+        blob=base64.b64encode(data).decode("ascii"),
+    )
+    return [info, EmbeddedResource(type="resource", resource=resource)]
+
+
+def _attachment_image_type(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 @mcp.tool(
